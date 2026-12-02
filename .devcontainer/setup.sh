@@ -3,6 +3,10 @@
 # The key comes from the Codespaces secret OPENROUTER_API_KEY (never from this repo).
 # One fixed model setup for everyone: the OpenRouter preset below (set up in the AI Shift account). Safe to run again.
 set -u
+# The terminal's Claude autostart waits for this file, so Claude never starts on half-written settings.
+DONE_FLAG=/tmp/.hackathon-setup-done
+rm -f "$DONE_FLAG"
+trap 'touch "$DONE_FLAG"' EXIT
 
 MODEL="@preset/the-ai-shift"
 # Pasted keys often carry a stray space or line break; strip all white space.
@@ -56,8 +60,9 @@ const deny = ["Read(~/.claude/**)", "Read(~/.claude.json)", "Bash(env)", "Bash(e
   // PDFs sent to the gateway are parsed for a fee on every request; CLAUDE.md says to use pdftotext instead.
   "Read(**/*.pdf)", "Read(//**/*.pdf)"];
 s.permissions.deny = Array.from(new Set([...(s.permissions.deny || []), ...deny]));
-fs.writeFileSync(settingsFile, JSON.stringify(s, null, 2));
-fs.chmodSync(settingsFile, 0o600);
+// Write to a temporary file and rename, so a Claude that is starting never reads half a file.
+fs.writeFileSync(settingsFile + ".tmp", JSON.stringify(s, null, 2), { mode: 0o600 });
+fs.renameSync(settingsFile + ".tmp", settingsFile);
 
 const stateFile = e.HK_CFG === path.join(e.HK_HOME, ".claude")
   ? path.join(e.HK_HOME, ".claude.json") : path.join(e.HK_CFG, ".claude.json");
@@ -67,7 +72,8 @@ j.hasCompletedOnboarding = true;
 j.diffTool = "terminal"; // show file changes in the terminal, not as a separate editor tab
 j.projects = j.projects || {};
 j.projects[e.HK_WS] = Object.assign(j.projects[e.HK_WS] || {}, { hasTrustDialogAccepted: true });
-fs.writeFileSync(stateFile, JSON.stringify(j, null, 2));
+fs.writeFileSync(stateFile + ".tmp", JSON.stringify(j, null, 2));
+fs.renameSync(stateFile + ".tmp", stateFile);
 ' || { echo "SETUP PROBLEM: could not write the Claude Code settings."; exit 0; }
 
 # PDF tools (pdftotext, pdftoppm), so PDFs are read here for free and never sent to the gateway.
@@ -81,16 +87,32 @@ fi
 # Defaults so students do not have to remember anything:
 # 1) Claude starts by itself in the first terminal and picks up the last chat (falls back to a new chat).
 BASHRC="$HOME/.bashrc"
-if ! grep -q "hackathon-autostart" "$BASHRC" 2>/dev/null; then
+if ! grep -q "hackathon-autostart v2" "$BASHRC" 2>/dev/null; then
+  # Drop an older autostart block (it ran to the end of the file's hackathon part), then add the new one.
+  if grep -q "hackathon-autostart" "$BASHRC" 2>/dev/null; then
+    sed '/^# hackathon-autostart/,/^fi$/d' "$BASHRC" > "$BASHRC.hk" && mv "$BASHRC.hk" "$BASHRC"
+  fi
   cat >> "$BASHRC" <<'RC'
-
-# hackathon-autostart: open Claude in the first terminal, continuing the last chat if there is one
+# hackathon-autostart v2: open Claude in the first terminal, continuing the last chat if there is one
 if [ "$TERM_PROGRAM" = "vscode" ] && [ -t 1 ] && command -v claude >/dev/null 2>&1; then
   _hk_pid="/tmp/.hackathon-claude.pid"
   if ! { [ -f "$_hk_pid" ] && kill -0 "$(cat "$_hk_pid" 2>/dev/null)" 2>/dev/null; }; then
     echo $$ > "$_hk_pid"
+    # Wait for setup to finish (first start), so Claude starts with its settings.
+    if [ ! -f /tmp/.hackathon-setup-done ]; then
+      echo "Getting Claude ready. Please wait..."
+      _hk_i=0; while [ ! -f /tmp/.hackathon-setup-done ] && [ "$_hk_i" -lt 180 ]; do sleep 1; _hk_i=$((_hk_i + 1)); done
+    fi
     _hk_dir="$HOME/.claude/projects/$(pwd | sed 's/[^A-Za-z0-9]/-/g')"
-    if ls "$_hk_dir"/*.jsonl >/dev/null 2>&1; then claude --continue || claude; else claude; fi
+    mkdir -p "$HOME/.hackathon"
+    for _hk_try in 1 2; do
+      _hk_t0=$(date +%s)
+      if ls "$_hk_dir"/*.jsonl >/dev/null 2>&1; then claude --continue || claude; else claude; fi
+      _hk_rc=$?; _hk_s=$(( $(date +%s) - _hk_t0 ))
+      echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) try $_hk_try exit $_hk_rc after ${_hk_s}s" >> "$HOME/.hackathon/claude-start.log"
+      # Claude closing within 15 seconds on the first try means it did not really start: try once more.
+      if [ "$_hk_try" = 1 ] && [ "$_hk_s" -lt 15 ]; then echo "Starting Claude again..."; sleep 3; else break; fi
+    done
     rm -f "$_hk_pid"
   fi
 fi
@@ -111,7 +133,10 @@ fi
 # Friendly first message in the terminal (replaces the default Codespaces welcome text). Best effort: never fails setup.
 LIVE_LINE=""
 _remote="$(git -C "$WORKSPACE" remote get-url origin 2>/dev/null | grep 'github\.com' | sed -E 's#(\.git)?$##; s#^.*github.com[:/]##')"
-if [ -n "$_remote" ]; then LIVE_LINE="Your page will be at: https://${_remote%%/*}.github.io/${_remote#*/}/"; fi
+# Same rule as CLAUDE.md: the current folder is my-project/ once it exists, else
+# landing-page/ - the bare repo root never has a page, so never link to it.
+_folder="landing-page"; [ -d "$WORKSPACE/my-project" ] && _folder="my-project"
+if [ -n "$_remote" ]; then LIVE_LINE="Your page will be at: https://${_remote%%/*}.github.io/${_remote#*/}/${_folder}/"; fi
 NOTICE_DIR="/usr/local/etc/vscode-dev-containers"
 if [ -d "$NOTICE_DIR" ]; then
   printf '%s\n' "Welcome! This is your own computer in the browser." "" "Claude starts by itself. Wait for the box with the arrow >." "Then paste your prompt and press Enter." "" "Your work is saved online every 5 minutes." "${LIVE_LINE}" "Stuck? Open START-HERE.md on the left." | sudo -n tee "$NOTICE_DIR/first-run-notice.txt" >/dev/null 2>&1 || true
